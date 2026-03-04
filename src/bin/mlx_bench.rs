@@ -8,6 +8,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use std::path::Path;
 use std::time::Instant;
 
 use qwen3_tts::models::talker::{Language, Speaker};
@@ -54,6 +55,14 @@ struct Args {
     /// Random seed
     #[arg(long, default_value_t = 42)]
     seed: u64,
+
+    /// Output directory for WAV files (if set, decodes and saves audio)
+    #[arg(long)]
+    output_dir: Option<String>,
+
+    /// Custom text to synthesize (skips benchmark texts)
+    #[arg(long)]
+    text: Option<String>,
 }
 
 /// Benchmark texts of increasing length.
@@ -93,6 +102,7 @@ fn run_benchmark(args: &Args) -> Result<()> {
     let sampling = MlxSamplingConfig {
         temperature: args.temperature,
         top_k: args.top_k,
+        ..Default::default()
     };
     println!(
         "Sampling: temperature={}, top_k={}, seed={}",
@@ -100,7 +110,32 @@ fn run_benchmark(args: &Args) -> Result<()> {
     );
     println!();
 
-    let texts = benchmark_texts();
+    // Optionally load candle decoder for WAV output
+    let decoder = if args.output_dir.is_some() {
+        use candle_core::Device;
+        use candle_core::safetensors::load;
+        let decoder_path = Path::new(&args.model_dir).join("speech_tokenizer/model.safetensors");
+        println!("Loading decoder from {:?}...", decoder_path);
+        let decoder_weights = load(&decoder_path, &Device::Cpu)?;
+        Some(qwen3_tts::models::codec::Decoder12Hz::from_weights(
+            &decoder_weights,
+            Default::default(),
+        )?)
+    } else {
+        None
+    };
+
+    if let Some(ref dir) = args.output_dir {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let custom_texts;
+    let texts: Vec<(&str, &str)> = if let Some(ref t) = args.text {
+        custom_texts = vec![("custom", t.as_str())];
+        custom_texts.iter().map(|(a, b)| (*a, *b)).collect()
+    } else {
+        benchmark_texts()
+    };
 
     for (label, text) in &texts {
         println!("=== {} ({} chars) ===", label, text.len());
@@ -124,6 +159,7 @@ fn run_benchmark(args: &Args) -> Result<()> {
 
         // Timed runs
         let mut timings: Vec<MlxGenerationTiming> = Vec::new();
+        let mut last_codes = None;
 
         for i in 0..args.iterations {
             let seed = args.seed + args.warmup as u64 + i as u64;
@@ -135,7 +171,6 @@ fn run_benchmark(args: &Args) -> Result<()> {
                 &sampling,
                 Some(seed),
             )?;
-            let _ = codes;
             let audio_duration = timing.num_frames as f64 / 12.5;
             let rtf = timing.total_ms / 1000.0 / audio_duration;
             let tok_per_sec = timing.num_frames as f64 / (timing.total_ms / 1000.0);
@@ -144,7 +179,29 @@ fn run_benchmark(args: &Args) -> Result<()> {
                 i + 1, args.iterations, timing.num_frames,
                 timing.total_ms, audio_duration, rtf, tok_per_sec, timing.ttft_ms
             );
+            last_codes = Some(codes);
             timings.push(timing);
+        }
+
+        // Decode and save WAV from last run
+        if let (Some(ref decoder), Some(ref codes), Some(ref dir)) =
+            (&decoder, &last_codes, &args.output_dir)
+        {
+            // Debug: print first 3 frames' codes
+            for (i, frame) in codes.iter().take(3).enumerate() {
+                println!("  frame[{}]: semantic={}, acoustic={:?}", i, frame[0], &frame[1..]);
+            }
+            if codes.len() > 3 {
+                println!("  ... ({} more frames)", codes.len() - 3);
+            }
+
+            use candle_core::Device;
+            let tensor = qwen3_tts::codes_to_tensor(codes, &Device::Cpu)?;
+            let waveform = decoder.decode(&tensor)?;
+            let audio = qwen3_tts::AudioBuffer::from_tensor(waveform, 24000)?;
+            let wav_path = Path::new(dir).join(format!("mlx_{}.wav", label));
+            audio.save(&wav_path)?;
+            println!("  saved: {:?} ({:.2}s)", wav_path, audio.duration());
         }
 
         // Summary

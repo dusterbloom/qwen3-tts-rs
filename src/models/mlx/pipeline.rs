@@ -20,6 +20,8 @@ use crate::models::talker::{codec_tokens, Language, Speaker, TalkerConfig};
 pub struct MlxSamplingConfig {
     pub temperature: f32,
     pub top_k: usize,
+    /// Suppress EOS for the first N frames (default: 2, matching candle).
+    pub min_new_tokens: usize,
 }
 
 impl Default for MlxSamplingConfig {
@@ -27,6 +29,7 @@ impl Default for MlxSamplingConfig {
         Self {
             temperature: 0.7,
             top_k: 50,
+            min_new_tokens: 10,
         }
     }
 }
@@ -36,6 +39,7 @@ impl MlxSamplingConfig {
         Self {
             temperature: 0.0,
             top_k: 1,
+            min_new_tokens: 10,
         }
     }
 }
@@ -139,15 +143,14 @@ impl MlxQwen3TTS {
     fn build_trailing_text(&mut self, input_ids: &[u32]) -> Result<(Array, usize, Array)> {
         let trailing_text_hidden = if input_ids.len() > 1 {
             let remaining_proj = self.talker.get_projected_text_embeddings(&input_ids[1..])?;
-            let tts_eos_embed = self.talker.get_projected_text_embeddings(
-                &[crate::models::talker::tts_tokens::TTS_EOS],
-            )?;
+            let tts_eos_embed = self
+                .talker
+                .get_projected_text_embeddings(&[crate::models::talker::tts_tokens::TTS_EOS])?;
             mlx_rs::ops::concatenate_axis(&[&remaining_proj, &tts_eos_embed], 1)
                 .map_err(|e| anyhow::anyhow!("trailing text concat: {}", e))?
         } else {
-            self.talker.get_projected_text_embeddings(
-                &[crate::models::talker::tts_tokens::TTS_EOS],
-            )?
+            self.talker
+                .get_projected_text_embeddings(&[crate::models::talker::tts_tokens::TTS_EOS])?
         };
         let trailing_text_len = trailing_text_hidden.shape()[1] as usize;
         let tts_pad_embed = self.talker.get_tts_pad_embed()?;
@@ -184,15 +187,24 @@ impl MlxQwen3TTS {
     ) -> Result<(FrameCodes, MlxGenerationTiming)> {
         let gen_start = std::time::Instant::now();
         let (codes, ttft_ms) = self.generate_with_voice_inner(
-            text_tokens, speaker, language, max_new_tokens, sampling, seed, Some(gen_start),
+            text_tokens,
+            speaker,
+            language,
+            max_new_tokens,
+            sampling,
+            seed,
+            Some(gen_start),
         )?;
         let total_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
         let num_frames = codes.len();
-        Ok((codes, MlxGenerationTiming {
-            ttft_ms: ttft_ms.unwrap_or(total_ms),
-            total_ms,
-            num_frames,
-        }))
+        Ok((
+            codes,
+            MlxGenerationTiming {
+                ttft_ms: ttft_ms.unwrap_or(total_ms),
+                total_ms,
+                num_frames,
+            },
+        ))
     }
 
     /// Synthesize with sampling configuration.
@@ -206,11 +218,18 @@ impl MlxQwen3TTS {
         seed: Option<u64>,
     ) -> Result<FrameCodes> {
         let (codes, _) = self.generate_with_voice_inner(
-            text_tokens, speaker, language, max_new_tokens, sampling, seed, None,
+            text_tokens,
+            speaker,
+            language,
+            max_new_tokens,
+            sampling,
+            seed,
+            None,
         )?;
         Ok(codes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn generate_with_voice_inner(
         &mut self,
         text_tokens: &[u32],
@@ -238,9 +257,10 @@ impl MlxQwen3TTS {
         let last_hidden = hidden.index((.., prefill_len - 1..prefill_len, ..));
         let mut offset = prefill_len as usize;
 
-        // Sample first semantic token
-        let first_token = self.sample_token(&logits, sampling, &mut rng)?;
-        first_token.eval()
+        // Sample first semantic token (frame_idx=0: EOS suppressed by min_new_tokens)
+        let first_token = self.sample_token(&logits, sampling, &mut rng, 0)?;
+        first_token
+            .eval()
             .map_err(|e| anyhow::anyhow!("eval first token: {}", e))?;
         let mut semantic_token: u32 = first_token.as_slice::<u32>()[0];
 
@@ -280,9 +300,11 @@ impl MlxQwen3TTS {
             }
 
             // Residual VQ sum
-            let acoustic_embed_sum = self.code_predictor
+            let acoustic_embed_sum = self
+                .code_predictor
                 .get_acoustic_embeddings_sum(&acoustic_codes)?;
-            let summed = semantic_embed.add(&acoustic_embed_sum)
+            let summed = semantic_embed
+                .add(&acoustic_embed_sum)
                 .map_err(|e| anyhow::anyhow!("residual VQ sum: {}", e))?;
 
             // Trailing text fusion
@@ -291,27 +313,29 @@ impl MlxQwen3TTS {
             } else {
                 tts_pad_embed.clone()
             };
-            let step_input = summed.add(&text_addition)
+            let step_input = summed
+                .add(&text_addition)
                 .map_err(|e| anyhow::anyhow!("step input: {}", e))?;
 
             // Talker step
-            let (h, new_logits) = self.talker.generate_step_with_embed(
-                &step_input,
-                &mut talker_kv_caches,
-                offset,
-            )?;
+            let (h, new_logits) =
+                self.talker
+                    .generate_step_with_embed(&step_input, &mut talker_kv_caches, offset)?;
             offset += 1;
             last_hidden = h;
 
-            // Sample next semantic token
-            let next_token = self.sample_token(&new_logits, sampling, &mut rng)?;
-            next_token.eval()
+            // Sample next semantic token (frame_idx+1 because this produces the token for the NEXT frame)
+            let next_token = self.sample_token(&new_logits, sampling, &mut rng, frame_idx + 1)?;
+            next_token
+                .eval()
                 .map_err(|e| anyhow::anyhow!("eval next token: {}", e))?;
             semantic_token = next_token.as_slice::<u32>()[0];
 
             // Periodically eval to prevent graph buildup
             if frame_idx % 8 == 7 {
-                last_hidden.eval().map_err(|e| anyhow::anyhow!("periodic eval: {}", e))?;
+                last_hidden
+                    .eval()
+                    .map_err(|e| anyhow::anyhow!("periodic eval: {}", e))?;
             }
         }
 
@@ -319,33 +343,56 @@ impl MlxQwen3TTS {
     }
 
     /// Sample a token from logits using temperature + top-k.
+    ///
+    /// Applies token suppression (control tokens → -inf) and min_new_tokens
+    /// EOS guard before sampling, matching the candle pipeline behavior.
     fn sample_token(
         &self,
         logits: &Array,
         config: &MlxSamplingConfig,
         rng: &mut u64,
+        frame_idx: usize,
     ) -> Result<Array> {
-        // logits: [1, 1, vocab]
-        let squeezed = logits.squeeze_axes(&[1])
+        // logits: [1, 1, vocab] or [1, vocab]
+        let squeezed = logits
+            .squeeze_axes(&[1])
             .map_err(|e| anyhow::anyhow!("squeeze: {}", e))?;
 
-        if config.temperature <= 0.0 || config.top_k <= 1 {
-            // Greedy
-            return mlx_rs::ops::indexing::argmax_axis(&squeezed, -1, None)
-                .map_err(|e| anyhow::anyhow!("argmax: {}", e));
-        }
-
-        // Convert to f32 for sampling
-        let logits_f32 = squeezed.as_dtype(mlx_rs::Dtype::Float32)
+        // Convert to f32 and apply penalties on CPU
+        let logits_f32 = squeezed
+            .as_dtype(mlx_rs::Dtype::Float32)
             .map_err(|e| anyhow::anyhow!("to f32: {}", e))?;
-        logits_f32.eval()
+        logits_f32
+            .eval()
             .map_err(|e| anyhow::anyhow!("eval logits: {}", e))?;
 
         let data: &[f32] = logits_f32.as_slice();
         let vocab_size = data.len();
 
+        // Apply token suppression + min_new_tokens EOS guard
+        let penalized = apply_logit_penalties(
+            data,
+            vocab_size,
+            codec_tokens::CODEC_EOS,
+            frame_idx,
+            config.min_new_tokens,
+        );
+
+        if config.temperature <= 0.0 || config.top_k <= 1 {
+            // Greedy: argmax on penalized logits
+            let (max_idx, _) = penalized
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .unwrap();
+            let result = Array::from_int(max_idx as i32);
+            return result
+                .as_dtype(mlx_rs::Dtype::Uint32)
+                .map_err(|e| anyhow::anyhow!("to u32: {}", e));
+        }
+
         // Apply temperature
-        let scaled: Vec<f32> = data.iter().map(|&x| x / config.temperature).collect();
+        let scaled: Vec<f32> = penalized.iter().map(|&x| x / config.temperature).collect();
 
         // Top-k: find top-k indices
         let k = config.top_k.min(vocab_size);
@@ -354,8 +401,14 @@ impl MlxQwen3TTS {
         indices.truncate(k);
 
         // Softmax over top-k
-        let max_val = indices.iter().map(|&i| scaled[i]).fold(f32::NEG_INFINITY, f32::max);
-        let exps: Vec<f32> = indices.iter().map(|&i| (scaled[i] - max_val).exp()).collect();
+        let max_val = indices
+            .iter()
+            .map(|&i| scaled[i])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = indices
+            .iter()
+            .map(|&i| (scaled[i] - max_val).exp())
+            .collect();
         let sum: f32 = exps.iter().sum();
         let probs: Vec<f32> = exps.iter().map(|&e| e / sum).collect();
 
@@ -372,7 +425,8 @@ impl MlxQwen3TTS {
         }
 
         let result = Array::from_int(selected as i32);
-        result.as_dtype(mlx_rs::Dtype::Uint32)
+        result
+            .as_dtype(mlx_rs::Dtype::Uint32)
             .map_err(|e| anyhow::anyhow!("to u32: {}", e))
     }
 
@@ -384,6 +438,41 @@ impl MlxQwen3TTS {
     pub fn cp_config(&self) -> &CodePredictorConfig {
         &self.cp_config
     }
+}
+
+/// Apply token suppression and min_new_tokens EOS guard to raw logits.
+///
+/// Mirrors candle's `apply_generation_penalties_gpu`:
+/// 1. Control tokens `[vocab_size - 1024, vocab_size)` → `-inf` (except EOS)
+/// 2. When `frame_idx < min_new_tokens`, EOS → `-inf`
+fn apply_logit_penalties(
+    logits: &[f32],
+    vocab_size: usize,
+    eos_id: u32,
+    frame_idx: usize,
+    min_new_tokens: usize,
+) -> Vec<f32> {
+    let suppress_start = vocab_size.saturating_sub(1024);
+    let mut out = logits.to_vec();
+
+    // 1. Suppress control tokens
+    for (i, val) in out
+        .iter_mut()
+        .enumerate()
+        .skip(suppress_start)
+        .take(vocab_size - suppress_start)
+    {
+        if i as u32 != eos_id {
+            *val = f32::NEG_INFINITY;
+        }
+    }
+
+    // 2. Min new tokens: suppress EOS early on
+    if frame_idx < min_new_tokens {
+        out[eos_id as usize] = f32::NEG_INFINITY;
+    }
+
+    out
 }
 
 /// Simple xorshift64 PRNG returning f64 in [0, 1).
@@ -399,10 +488,62 @@ fn xorshift64(state: &mut u64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::talker::codec_tokens::{CODEC_EOS, CODEC_VOCAB_SIZE};
 
     #[test]
     fn test_mlx_pipeline_struct() {
         // Just verify the types compile
         let _: fn() -> FrameCodes = || Vec::new();
+    }
+
+    #[test]
+    fn test_suppress_control_tokens() {
+        // Control tokens [2048..3072) except EOS (2150) should be set to -inf
+        let mut logits = vec![1.0f32; CODEC_VOCAB_SIZE];
+        let result = apply_logit_penalties(&logits, CODEC_VOCAB_SIZE, CODEC_EOS, 10, 2);
+
+        // Normal tokens below 2048 should be untouched
+        assert_eq!(result[0], 1.0);
+        assert_eq!(result[100], 1.0);
+        assert_eq!(result[2047], 1.0);
+
+        // Control token 2048 should be -inf (suppressed)
+        assert!(result[2048].is_infinite() && result[2048] < 0.0);
+        // Control token 3071 should be -inf
+        assert!(result[3071].is_infinite() && result[3071] < 0.0);
+        // Speaker token Ryan=3061 should be -inf
+        assert!(result[3061].is_infinite() && result[3061] < 0.0);
+
+        // EOS (2150) should be preserved (frame_idx=10 > min_new_tokens=2)
+        assert_eq!(result[CODEC_EOS as usize], 1.0);
+    }
+
+    #[test]
+    fn test_min_new_tokens_suppresses_eos() {
+        // When frame_idx < min_new_tokens, EOS should also be suppressed
+        let logits = vec![1.0f32; CODEC_VOCAB_SIZE];
+        let result = apply_logit_penalties(&logits, CODEC_VOCAB_SIZE, CODEC_EOS, 0, 2);
+
+        // EOS should be -inf at frame 0
+        assert!(result[CODEC_EOS as usize].is_infinite() && result[CODEC_EOS as usize] < 0.0);
+
+        // frame 1 still < min_new_tokens=2
+        let result = apply_logit_penalties(&logits, CODEC_VOCAB_SIZE, CODEC_EOS, 1, 2);
+        assert!(result[CODEC_EOS as usize].is_infinite() && result[CODEC_EOS as usize] < 0.0);
+
+        // frame 2 >= min_new_tokens=2, EOS should be allowed
+        let result = apply_logit_penalties(&logits, CODEC_VOCAB_SIZE, CODEC_EOS, 2, 2);
+        assert_eq!(result[CODEC_EOS as usize], 1.0);
+    }
+
+    #[test]
+    fn test_normal_codec_tokens_untouched() {
+        // Valid codec tokens [0..2048) should never be modified
+        let logits: Vec<f32> = (0..CODEC_VOCAB_SIZE).map(|i| i as f32).collect();
+        let result = apply_logit_penalties(&logits, CODEC_VOCAB_SIZE, CODEC_EOS, 10, 2);
+
+        for i in 0..2048 {
+            assert_eq!(result[i], i as f32, "token {} was modified", i);
+        }
     }
 }

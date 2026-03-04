@@ -70,7 +70,7 @@ pub struct MlxRoPEConfig {
 /// Uses `mlx_rs::fast::rope` which is a fused Metal kernel —
 /// much faster than the manual cos/sin approach used in candle.
 ///
-/// Input shape: `[batch, seq, heads, head_dim]` (pre-transpose)
+/// Input shape: `[batch, heads, seq, head_dim]` (post-transpose)
 pub fn apply_rope(
     q: &Array,
     k: &Array,
@@ -162,16 +162,18 @@ impl MlxAttention {
         let k = self.k_norm.forward(&k)
             .map_err(|e| anyhow::anyhow!("k_norm: {}", e))?;
 
-        // Apply RoPE
-        let (q, k) = apply_rope(&q, &k, &self.rope_config, offset)?;
-
-        // Transpose to [batch, heads, seq, head_dim] for attention
+        // Transpose to [batch, heads, seq, head_dim] BEFORE RoPE.
+        // MLX fast::rope applies positional encoding along dim -2,
+        // so we need seq in that position (not heads).
         let q = q.transpose_axes(&[0, 2, 1, 3])
             .map_err(|e| anyhow::anyhow!("q transpose: {}", e))?;
         let k = k.transpose_axes(&[0, 2, 1, 3])
             .map_err(|e| anyhow::anyhow!("k transpose: {}", e))?;
         let v = v.transpose_axes(&[0, 2, 1, 3])
             .map_err(|e| anyhow::anyhow!("v transpose: {}", e))?;
+
+        // Apply RoPE on [batch, heads, seq, head_dim] — dim -2 is now seq
+        let (q, k) = apply_rope(&q, &k, &self.rope_config, offset)?;
 
         // Update KV cache
         let (k, v) = if let Some(cache) = kv_cache {
