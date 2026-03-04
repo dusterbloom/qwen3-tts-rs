@@ -25,6 +25,7 @@ accelerate = ["candle-core/accelerate", "candle-nn/accelerate", "candle-transfor
 mkl = ["candle-core/mkl", "candle-nn/mkl", "candle-transformers/mkl"]
 cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 flash-attn = ["cuda", "dep:candle-flash-attn"]
+mlx = ["dep:mlx-rs"]
 profiling = ["dep:tracing-chrome"]
 
 [dependencies]
@@ -65,6 +66,9 @@ indicatif = { version = "0.18", optional = true }
 hf-hub = { version = "0.4", default-features = false, features = ["ureq"], optional = true }
 audioadapter-buffers = "2.0.0"
 
+# MLX backend (optional, macOS only)
+mlx-rs = { version = "0.25", optional = true }
+
 # Profiling (optional)
 tracing-chrome = { version = "0.7", optional = true }
 half = "2.7.1"
@@ -97,6 +101,11 @@ harness = false
 name = "e2e_bench"
 path = "benches/e2e_bench.rs"
 required-features = ["cli"]
+
+[[bin]]
+name = "mlx_bench"
+path = "src/bin/mlx_bench.rs"
+required-features = ["cli", "mlx"]
 
 [profile.release]
 lto = true
