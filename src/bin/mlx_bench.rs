@@ -14,7 +14,7 @@ use qwen3_tts::models::talker::{Language, Speaker};
 use qwen3_tts::tokenizer::TextTokenizer;
 
 #[cfg(feature = "mlx")]
-use qwen3_tts::models::mlx::pipeline::{MlxQwen3TTS, MlxSamplingConfig};
+use qwen3_tts::models::mlx::pipeline::{MlxGenerationTiming, MlxQwen3TTS, MlxSamplingConfig};
 
 #[derive(Parser, Debug)]
 #[command(name = "mlx_bench", about = "MLX backend TTS benchmark")]
@@ -123,13 +123,11 @@ fn run_benchmark(args: &Args) -> Result<()> {
         }
 
         // Timed runs
-        let mut times = Vec::new();
-        let mut frame_counts = Vec::new();
+        let mut timings: Vec<MlxGenerationTiming> = Vec::new();
 
         for i in 0..args.iterations {
             let seed = args.seed + args.warmup as u64 + i as u64;
-            let start = Instant::now();
-            let codes = pipeline.generate_with_voice_sampled(
+            let (codes, timing) = pipeline.generate_with_voice_timed(
                 &input_ids,
                 speaker,
                 language,
@@ -137,38 +135,30 @@ fn run_benchmark(args: &Args) -> Result<()> {
                 &sampling,
                 Some(seed),
             )?;
-            let elapsed = start.elapsed();
-            let num_frames = codes.len();
-
-            times.push(elapsed.as_secs_f64());
-            frame_counts.push(num_frames);
-
-            let audio_duration = num_frames as f64 / 12.5;
-            let rtf = elapsed.as_secs_f64() / audio_duration;
-            let tok_per_sec = num_frames as f64 / elapsed.as_secs_f64();
+            let _ = codes;
+            let audio_duration = timing.num_frames as f64 / 12.5;
+            let rtf = timing.total_ms / 1000.0 / audio_duration;
+            let tok_per_sec = timing.num_frames as f64 / (timing.total_ms / 1000.0);
             println!(
-                "  run {}/{}: {} frames, {:.2}s wall, {:.2}s audio, RTF {:.3}, {:.1} tok/s",
-                i + 1,
-                args.iterations,
-                num_frames,
-                elapsed.as_secs_f64(),
-                audio_duration,
-                rtf,
-                tok_per_sec
+                "  run {}/{}: {} frames, {:.0}ms wall, {:.2}s audio, RTF {:.3}, {:.1} tok/s, TTFT {:.0}ms",
+                i + 1, args.iterations, timing.num_frames,
+                timing.total_ms, audio_duration, rtf, tok_per_sec, timing.ttft_ms
             );
+            timings.push(timing);
         }
 
         // Summary
-        let avg_time: f64 = times.iter().sum::<f64>() / times.len() as f64;
-        let avg_frames: f64 =
-            frame_counts.iter().sum::<usize>() as f64 / frame_counts.len() as f64;
+        let n = timings.len() as f64;
+        let avg_total: f64 = timings.iter().map(|t| t.total_ms).sum::<f64>() / n;
+        let avg_frames: f64 = timings.iter().map(|t| t.num_frames as f64).sum::<f64>() / n;
+        let avg_ttft: f64 = timings.iter().map(|t| t.ttft_ms).sum::<f64>() / n;
         let avg_audio = avg_frames / 12.5;
-        let avg_rtf = avg_time / avg_audio;
-        let avg_tok_per_sec = avg_frames / avg_time;
+        let avg_rtf = avg_total / 1000.0 / avg_audio;
+        let avg_tok_per_sec = avg_frames / (avg_total / 1000.0);
 
         println!();
-        println!("  avg: {:.2}s wall, {:.2}s audio", avg_time, avg_audio);
-        println!("  avg RTF: {:.3}", avg_rtf);
+        println!("  avg: {:.0}ms wall, {:.2}s audio", avg_total, avg_audio);
+        println!("  avg RTF: {:.3}, avg TTFT: {:.0}ms", avg_rtf, avg_ttft);
         println!("  avg tok/s: {:.1}", avg_tok_per_sec);
         println!(
             "  vs candle Metal (RTF 1.44): {:.1}x {}",

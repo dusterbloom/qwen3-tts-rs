@@ -43,6 +43,17 @@ impl MlxSamplingConfig {
 /// Type alias for generated frame codes.
 pub type FrameCodes = Vec<Vec<u32>>;
 
+/// Timing breakdown from generation.
+#[derive(Debug, Clone)]
+pub struct MlxGenerationTiming {
+    /// Time to produce the first frame (prefill + first CP + first sample).
+    pub ttft_ms: f64,
+    /// Total wall-clock time.
+    pub total_ms: f64,
+    /// Number of frames generated.
+    pub num_frames: usize,
+}
+
 /// MLX pipeline for Qwen3-TTS inference.
 ///
 /// Owns the MLX TalkerModel and CodePredictor. The Decoder12Hz stays on candle
@@ -161,6 +172,29 @@ impl MlxQwen3TTS {
         )
     }
 
+    /// Synthesize with sampling, returning codes + timing.
+    pub fn generate_with_voice_timed(
+        &mut self,
+        text_tokens: &[u32],
+        speaker: Speaker,
+        language: Language,
+        max_new_tokens: usize,
+        sampling: &MlxSamplingConfig,
+        seed: Option<u64>,
+    ) -> Result<(FrameCodes, MlxGenerationTiming)> {
+        let gen_start = std::time::Instant::now();
+        let (codes, ttft_ms) = self.generate_with_voice_inner(
+            text_tokens, speaker, language, max_new_tokens, sampling, seed, Some(gen_start),
+        )?;
+        let total_ms = gen_start.elapsed().as_secs_f64() * 1000.0;
+        let num_frames = codes.len();
+        Ok((codes, MlxGenerationTiming {
+            ttft_ms: ttft_ms.unwrap_or(total_ms),
+            total_ms,
+            num_frames,
+        }))
+    }
+
     /// Synthesize with sampling configuration.
     pub fn generate_with_voice_sampled(
         &mut self,
@@ -171,6 +205,22 @@ impl MlxQwen3TTS {
         sampling: &MlxSamplingConfig,
         seed: Option<u64>,
     ) -> Result<FrameCodes> {
+        let (codes, _) = self.generate_with_voice_inner(
+            text_tokens, speaker, language, max_new_tokens, sampling, seed, None,
+        )?;
+        Ok(codes)
+    }
+
+    fn generate_with_voice_inner(
+        &mut self,
+        text_tokens: &[u32],
+        speaker: Speaker,
+        language: Language,
+        max_new_tokens: usize,
+        sampling: &MlxSamplingConfig,
+        seed: Option<u64>,
+        gen_start: Option<std::time::Instant>,
+    ) -> Result<(FrameCodes, Option<f64>)> {
         let (trailing_text_hidden, trailing_text_len, tts_pad_embed) =
             self.build_trailing_text(text_tokens)?;
 
@@ -197,6 +247,7 @@ impl MlxQwen3TTS {
         let mut last_hidden = last_hidden;
         let mut all_codes: FrameCodes = Vec::new();
         let mut cp_kv_caches = self.code_predictor.new_kv_caches();
+        let mut ttft_ms: Option<f64> = None;
 
         let eos_id = codec_tokens::CODEC_EOS;
 
@@ -220,6 +271,13 @@ impl MlxQwen3TTS {
             frame.push(semantic_token);
             frame.extend_from_slice(&acoustic_codes);
             all_codes.push(frame);
+
+            // Record TTFT after first frame completes
+            if frame_idx == 0 {
+                if let Some(start) = gen_start {
+                    ttft_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
 
             // Residual VQ sum
             let acoustic_embed_sum = self.code_predictor
@@ -257,7 +315,7 @@ impl MlxQwen3TTS {
             }
         }
 
-        Ok(all_codes)
+        Ok((all_codes, ttft_ms))
     }
 
     /// Sample a token from logits using temperature + top-k.
